@@ -203,11 +203,14 @@ module.exports = async () => {
   // Start HTTP Server(s)
   // ----------------------------------------
 
-  await WIKI.servers.startHTTP()
+  // Tofu (2026-11-04): modified by Tofu for its app gallery: this returns what starts the servers instead of starting
+  // them, so that the kernel opens the port only after its post-boot step (server/core/kernel.js, bootMaster), which
+  // loads the sign-in strategies the routes above need. Upstream started them here and returned true.
+  return async () => {
+    await WIKI.servers.startHTTP()
 
-  if (WIKI.config.ssl.enabled === true || WIKI.config.ssl.enabled === 'true' || WIKI.config.ssl.enabled === 1 || WIKI.config.ssl.enabled === '1') {
-    await WIKI.servers.startHTTPS()
+    if (WIKI.config.ssl.enabled === true || WIKI.config.ssl.enabled === 'true' || WIKI.config.ssl.enabled === 1 || WIKI.config.ssl.enabled === '1') {
+      await WIKI.servers.startHTTPS()
+    }
   }
-
-  return true
 }

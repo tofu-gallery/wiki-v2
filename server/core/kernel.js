@@ -57,8 +57,23 @@ module.exports = {
         require('../setup')()
       } else {
         await this.preBootMaster()
-        await require('../master')()
-        this.postBootMaster()
+        // Tofu (2026-11-04): modified by Tofu for its app gallery: the port opens only once the wiki can answer every
+        // request. Tofu's hosting starts a new server for a request and forwards that request the moment the port is
+        // open. Upstream opened the port at the end of ../master, then ran postBootMaster without waiting for it, and
+        // postBootMaster loads the sign-in strategies, among them "jwt", which every request but a static file's
+        // passes through: on a set-up wiki, the requests that reached a cold start before they were loaded answered
+        // 500 (Unknown authentication strategy "jwt"). Now ../master returns what starts the servers, and they start
+        // after postBootMaster. An error in postBootMaster is logged and the servers start anyway, as they did
+        // upstream, where nothing waited for it. Setup mode (above) is unchanged; a server that leaves it starts the
+        // wiki here.
+        const startServers = await require('../master')()
+        try {
+          await this.postBootMaster()
+        } catch (err) {
+          WIKI.logger.error('Post-boot sequence: [ FAILED ]')
+          WIKI.logger.error(err)
+        }
+        await startServers()
       }
     } catch (err) {
       WIKI.logger.error(err)
