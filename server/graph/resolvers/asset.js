@@ -50,6 +50,9 @@ module.exports = {
     async createFolder(obj, args, context) {
       try {
         const folderSlug = sanitize(args.slug).toLowerCase()
+        if (!folderSlug || assetHelper.hasGitSegment(folderSlug)) {
+          throw new WIKI.Error.AssetFolderInvalid()
+        }
         const parentFolderId = args.parentFolderId === 0 ? null : args.parentFolderId
         const result = await WIKI.models.assetFolders.query().where({
           parentId: parentFolderId,

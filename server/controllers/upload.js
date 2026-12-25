@@ -4,6 +4,7 @@ const _ = require('lodash')
 const multer = require('multer')
 const path = require('path')
 const sanitize = require('sanitize-filename')
+const assetHelper = require('../helpers/asset')
 
 /* global WIKI */
 
@@ -84,6 +85,14 @@ router.post('/u', (req, res, next) => {
     return res.status(403).json({
       succeeded: false,
       message: 'You are not authorized to upload files to this folder.'
+    })
+  }
+
+  // Reject git metadata paths
+  if (assetHelper.hasGitSegment(assetPath)) {
+    return res.status(400).json({
+      succeeded: false,
+      message: 'Invalid file name or folder.'
     })
   }
 
