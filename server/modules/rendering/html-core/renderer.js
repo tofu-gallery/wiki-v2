@@ -279,6 +279,10 @@ module.exports = {
           if (mustacheRegExp.test(rawText)) {
             if (!item.parent || item.parent.name === 'body') {
               $(item).wrap($('<p>').attr('v-pre', true))
+            } else if (item.parent.type === 'root') {
+              // <template> children live under a fragment node that is never serialized,
+              // so v-pre must be set on a real wrapper element instead of the parent
+              $(item).wrap($('<span>').attr('v-pre', true))
             } else {
               $(item).parent().attr('v-pre', true)
             }
