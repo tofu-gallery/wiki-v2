@@ -9,6 +9,10 @@ module.exports = {
     message: 'An asset folder with the same name already exists.',
     code: 2002
   }),
+  AssetFolderInvalid: CustomError('AssetFolderInvalid', {
+    message: 'The asset folder name is invalid.',
+    code: 2010
+  }),
   AssetGenericError: CustomError('AssetGenericError', {
     message: 'An unexpected error occured during asset operation.',
     code: 2001

@@ -10,6 +10,7 @@ const os = require('os')
 const pageHelper = require('../../../helpers/page')
 const assetHelper = require('../../../helpers/asset')
 const commonDisk = require('../disk/common')
+const { resolveRepoPath } = require('./paths')
 
 /* global WIKI */
 
@@ -300,7 +301,7 @@ module.exports = {
     if (this.config.alwaysNamespace || (WIKI.config.lang.namespacing && WIKI.config.lang.code !== page.localeCode)) {
       fileName = `${page.localeCode}/${fileName}`
     }
-    const filePath = path.join(this.repoPath, fileName)
+    const filePath = await resolveRepoPath(this.repoPath, fileName)
     await fs.outputFile(filePath, page.injectMetadata(), 'utf8')
 
     const gitFilePath = `./${fileName}`
@@ -322,7 +323,7 @@ module.exports = {
     if (this.config.alwaysNamespace || (WIKI.config.lang.namespacing && WIKI.config.lang.code !== page.localeCode)) {
       fileName = `${page.localeCode}/${fileName}`
     }
-    const filePath = path.join(this.repoPath, fileName)
+    const filePath = await resolveRepoPath(this.repoPath, fileName)
     await fs.outputFile(filePath, page.injectMetadata(), 'utf8')
 
     const gitFilePath = `./${fileName}`
@@ -372,8 +373,8 @@ module.exports = {
       }
     }
 
-    const sourceFilePath = path.join(this.repoPath, sourceFileName)
-    const destinationFilePath = path.join(this.repoPath, destinationFileName)
+    const sourceFilePath = await resolveRepoPath(this.repoPath, sourceFileName)
+    const destinationFilePath = await resolveRepoPath(this.repoPath, destinationFileName)
     await fs.move(sourceFilePath, destinationFilePath)
 
     await this.git.rm(`./${sourceFileName}`)
@@ -389,7 +390,7 @@ module.exports = {
    */
   async assetUploaded (asset) {
     WIKI.logger.info(`(STORAGE/GIT) Committing new file ${asset.path}...`)
-    const filePath = path.join(this.repoPath, asset.path)
+    const filePath = await resolveRepoPath(this.repoPath, asset.path)
     await fs.outputFile(filePath, asset.data, 'utf8')
 
     await this.git.add(`./${asset.path}`)
@@ -403,6 +404,11 @@ module.exports = {
    * @param {Object} asset Asset to upload
    */
   async assetDeleted (asset) {
+    if (assetHelper.hasGitSegment(asset.path)) {
+      // Never tracked, so there is nothing to remove from the repository
+      WIKI.logger.warn(`(STORAGE/GIT) Skipping removal of unsafe path ${asset.path}`)
+      return
+    }
     WIKI.logger.info(`(STORAGE/GIT) Committing removed file ${asset.path}...`)
 
     await this.git.rm(`./${asset.path}`)
@@ -418,6 +424,8 @@ module.exports = {
   async assetRenamed (asset) {
     WIKI.logger.info(`(STORAGE/GIT) Committing file move from ${asset.path} to ${asset.destinationPath}...`)
 
+    await resolveRepoPath(this.repoPath, asset.path)
+    await resolveRepoPath(this.repoPath, asset.destinationPath)
     await this.git.mv(`./${asset.path}`, `./${asset.destinationPath}`)
     await this.git.commit(`docs: rename ${asset.path} to ${asset.destinationPath}`, [asset.path, asset.destinationPath], {
       '--author': `"${asset.moveAuthorName} <${asset.moveAuthorEmail}>"`
@@ -486,7 +494,13 @@ module.exports = {
             fileName = `${page.localeCode}/${fileName}`
           }
           WIKI.logger.info(`(STORAGE/GIT) Adding page ${fileName}...`)
-          const filePath = path.join(this.repoPath, fileName)
+          let filePath
+          try {
+            filePath = await resolveRepoPath(this.repoPath, fileName)
+          } catch (err) {
+            WIKI.logger.warn(`(STORAGE/GIT) Skipping page ${fileName}: ${err.message}`)
+            return cb()
+          }
           await fs.outputFile(filePath, pageHelper.injectPageMetadata(page), 'utf8')
           await this.git.add(`./${fileName}`)
           cb()
@@ -504,7 +518,14 @@ module.exports = {
         transform: async (asset, enc, cb) => {
           const filename = (asset.folderId && asset.folderId > 0) ? `${_.get(assetFolders, asset.folderId)}/${asset.filename}` : asset.filename
           WIKI.logger.info(`(STORAGE/GIT) Adding asset ${filename}...`)
-          await fs.outputFile(path.join(this.repoPath, filename), asset.data)
+          let filePath
+          try {
+            filePath = await resolveRepoPath(this.repoPath, filename)
+          } catch (err) {
+            WIKI.logger.warn(`(STORAGE/GIT) Skipping asset ${filename}: ${err.message}`)
+            return cb()
+          }
+          await fs.outputFile(filePath, asset.data)
           await this.git.add(`./${filename}`)
           cb()
         }
