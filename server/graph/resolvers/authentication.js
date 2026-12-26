@@ -199,6 +199,13 @@ module.exports = {
      */
     async updateStrategies (obj, args, context) {
       try {
+        // strategyKey is used to load the module from disk, only accept known strategies
+        for (const str of args.strategies) {
+          if (!_.some(WIKI.data.authentication, ['key', str.strategyKey])) {
+            throw new Error(`Invalid authentication strategy: ${str.strategyKey}`)
+          }
+        }
+
         const previousStrategies = await WIKI.models.authentication.getStrategies()
         for (const str of args.strategies) {
           const newStr = {

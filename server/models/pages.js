@@ -382,18 +382,15 @@ module.exports = class Page extends Model {
       throw new WIKI.Error.PageUpdateForbidden()
     }
 
+    // -> Resolve destination
+    const destinationLocale = opts.locale || ogPage.localeCode
+    const destinationPath = (opts.path && opts.path !== ogPage.path) ? WIKI.models.pages.normalizeDestinationPath(opts.path) : ogPage.path
+    const shouldMove = destinationLocale !== ogPage.localeCode || destinationPath !== ogPage.path
+
     // -> Check for empty content
     if (!opts.content || _.trim(opts.content).length < 1) {
       throw new WIKI.Error.PageEmptyContent()
     }
-
-    // -> Create version snapshot
-    await WIKI.models.pageHistory.addVersion({
-      ...ogPage,
-      isPublished: ogPage.isPublished === true || ogPage.isPublished === 1,
-      action: opts.action ? opts.action : 'updated',
-      versionDate: ogPage.updatedAt
-    })
 
     // -> Format Extra Properties
     if (!_.isPlainObject(ogPage.extra)) {
@@ -403,8 +400,8 @@ module.exports = class Page extends Model {
     // -> Format CSS Scripts
     let scriptCss = _.get(ogPage, 'extra.css', '')
     if (WIKI.auth.checkAccess(opts.user, ['write:styles'], {
-      locale: opts.locale,
-      path: opts.path
+      locale: ogPage.localeCode,
+      path: ogPage.path
     })) {
       if (!_.isEmpty(opts.scriptCss)) {
         scriptCss = new CleanCSS({ inline: false }).minify(opts.scriptCss).styles
@@ -416,11 +413,30 @@ module.exports = class Page extends Model {
     // -> Format JS Scripts
     let scriptJs = _.get(ogPage, 'extra.js', '')
     if (WIKI.auth.checkAccess(opts.user, ['write:scripts'], {
-      locale: opts.locale,
-      path: opts.path
+      locale: ogPage.localeCode,
+      path: ogPage.path
     })) {
       scriptJs = opts.scriptJs || ''
     }
+
+    // -> Check move access (must occur before any change is saved)
+    if (shouldMove) {
+      WIKI.models.pages.checkMoveAccess({
+        user: opts.user,
+        page: ogPage,
+        extra: { js: scriptJs, css: scriptCss },
+        destinationLocale,
+        destinationPath
+      })
+    }
+
+    // -> Create version snapshot
+    await WIKI.models.pageHistory.addVersion({
+      ...ogPage,
+      isPublished: ogPage.isPublished === true || ogPage.isPublished === 1,
+      action: opts.action ? opts.action : 'updated',
+      versionDate: ogPage.updatedAt
+    })
 
     // -> Update page
     await WIKI.models.pages.query().patch({
@@ -460,19 +476,11 @@ module.exports = class Page extends Model {
     }
 
     // -> Perform move?
-    if ((opts.locale && opts.locale !== page.localeCode) || (opts.path && opts.path !== page.path)) {
-      // -> Check target path access
-      if (!WIKI.auth.checkAccess(opts.user, ['write:pages'], {
-        locale: opts.locale,
-        path: opts.path
-      })) {
-        throw new WIKI.Error.PageMoveForbidden()
-      }
-
+    if (shouldMove) {
       await WIKI.models.pages.movePage({
         id: page.id,
-        destinationLocale: opts.locale,
-        destinationPath: opts.path,
+        destinationLocale,
+        destinationPath,
         user: opts.user
       })
     } else {
@@ -657,6 +665,66 @@ module.exports = class Page extends Model {
   }
 
   /**
+   * Validate a destination path and strip its leading / trailing slash
+   *
+   * @param {String} destinationPath Destination path
+   * @returns {String} Normalized path
+   */
+  static normalizeDestinationPath(destinationPath) {
+    // -> Validate path
+    if (destinationPath.includes('.') || destinationPath.includes(' ') || destinationPath.includes('\\') || destinationPath.includes('//')) {
+      throw new WIKI.Error.PageIllegalPath()
+    }
+
+    // -> Remove trailing slash
+    if (destinationPath.endsWith('/')) {
+      destinationPath = destinationPath.slice(0, -1)
+    }
+
+    // -> Remove starting slash
+    if (destinationPath.startsWith('/')) {
+      destinationPath = destinationPath.slice(1)
+    }
+
+    return destinationPath
+  }
+
+  /**
+   * Ensure a user can move a page to a destination. Throws if not allowed.
+   *
+   * @param {Object} opts
+   * @param {Object} opts.user User performing the move
+   * @param {Object} opts.page Page at its current location
+   * @param {Object} opts.extra Scripts (js) and styles (css) the page will carry to the destination
+   * @param {String} opts.destinationLocale Destination locale
+   * @param {String} opts.destinationPath Normalized destination path
+   */
+  static checkMoveAccess({ user, page, extra, destinationLocale, destinationPath }) {
+    const destination = { locale: destinationLocale, path: destinationPath }
+
+    // -> Check for source page access
+    if (!WIKI.auth.checkAccess(user, ['manage:pages'], {
+      locale: page.localeCode,
+      path: page.path
+    })) {
+      throw new WIKI.Error.PageMoveForbidden()
+    }
+
+    // -> Check for destination page access
+    if (!WIKI.auth.checkAccess(user, ['write:pages'], destination)) {
+      throw new WIKI.Error.PageMoveForbidden()
+    }
+
+    // -> Scripts and styles must also be allowed at the destination
+    if (!_.isEmpty(_.get(extra, 'js')) && !WIKI.auth.checkAccess(user, ['write:scripts'], destination)) {
+      throw new WIKI.Error.PageMoveForbidden()
+    }
+    if (!_.isEmpty(_.get(extra, 'css')) && !WIKI.auth.checkAccess(user, ['write:styles'], destination)) {
+      throw new WIKI.Error.PageMoveForbidden()
+    }
+  }
+
+  /**
    * Move a Page
    *
    * @param {Object} opts Page Properties
@@ -676,35 +744,17 @@ module.exports = class Page extends Model {
       throw new WIKI.Error.PageNotFound()
     }
 
-    // -> Validate path
-    if (opts.destinationPath.includes('.') || opts.destinationPath.includes(' ') || opts.destinationPath.includes('\\') || opts.destinationPath.includes('//')) {
-      throw new WIKI.Error.PageIllegalPath()
-    }
+    // -> Validate and normalize path
+    opts.destinationPath = WIKI.models.pages.normalizeDestinationPath(opts.destinationPath)
 
-    // -> Remove trailing slash
-    if (opts.destinationPath.endsWith('/')) {
-      opts.destinationPath = opts.destinationPath.slice(0, -1)
-    }
-
-    // -> Remove starting slash
-    if (opts.destinationPath.startsWith('/')) {
-      opts.destinationPath = opts.destinationPath.slice(1)
-    }
-
-    // -> Check for source page access
-    if (!WIKI.auth.checkAccess(opts.user, ['manage:pages'], {
-      locale: page.localeCode,
-      path: page.path
-    })) {
-      throw new WIKI.Error.PageMoveForbidden()
-    }
-    // -> Check for destination page access
-    if (!WIKI.auth.checkAccess(opts.user, ['write:pages'], {
-      locale: opts.destinationLocale,
-      path: opts.destinationPath
-    })) {
-      throw new WIKI.Error.PageMoveForbidden()
-    }
+    // -> Check for source and destination access
+    WIKI.models.pages.checkMoveAccess({
+      user: opts.user,
+      page,
+      extra: page.extra,
+      destinationLocale: opts.destinationLocale,
+      destinationPath: opts.destinationPath
+    })
 
     // -> Check for existing page at destination path
     const destPage = await WIKI.models.pages.query().findOne({
