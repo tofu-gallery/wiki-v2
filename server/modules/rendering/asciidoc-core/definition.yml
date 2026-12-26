@@ -6,15 +6,4 @@ input: asciidoc
 output: html
 icon: mdi-sitemap
 enabledDefault: true
-props:
-  safeMode:
-    type: String
-    default: server
-    title: Safe Mode
-    hint: Sets the safe mode to use when parsing content to HTML.
-    order: 1
-    enum:
-      - unsafe
-      - safe
-      - server
-      - secure
+props: {}

@@ -5,7 +5,9 @@ module.exports = {
   async render() {
     const html = asciidoctor.convert(this.input, {
       standalone: false,
-      safe: this.config.safeMode,
+      // Must always be 'secure'. Any lower mode lets page authors read local files
+      // (config, database, cache, keys) using include directives or data-uri images.
+      safe: 'secure',
       attributes: {
         showtitle: true,
         icons: 'font'
