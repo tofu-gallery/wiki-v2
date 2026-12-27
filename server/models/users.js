@@ -166,12 +166,6 @@ module.exports = class User extends Model {
     const provider = _.get(WIKI.auth.strategies, providerKey, {})
     provider.info = _.find(WIKI.data.authentication, ['key', provider.stategyKey])
 
-    // Find existing user
-    let user = await WIKI.models.users.query().findOne({
-      providerId: _.toString(profile.id),
-      providerKey
-    })
-
     // Parse email
     let primaryEmail = ''
     if (_.isArray(profile.emails)) {
@@ -190,16 +184,30 @@ module.exports = class User extends Model {
     }
     primaryEmail = _.toLower(primaryEmail)
 
+    // Find existing user
+    // -> Some databases ignore case and accents, so the results can include look-alikes of the
+    //    provider ID. A difference in case only is tolerated if the email address is the same, as
+    //    some providers return the username as typed by the user.
+    const providerId = _.toString(profile.id)
+    const matchingUsers = await WIKI.models.users.query().where({
+      providerId,
+      providerKey
+    })
+    let user = _.find(matchingUsers, ['providerId', providerId]) || _.find(matchingUsers, usr => {
+      return _.toLower(usr.providerId) === _.toLower(providerId) && _.toLower(usr.email) === primaryEmail
+    })
+
     // Find pending social user
     if (!user) {
-      user = await WIKI.models.users.query().findOne({
+      const pendingUsers = await WIKI.models.users.query().where({
         email: primaryEmail,
         providerId: null,
         providerKey
       })
+      user = _.find(pendingUsers, usr => _.toLower(usr.email) === primaryEmail)
       if (user) {
         user = await user.$query().patchAndFetch({
-          providerId: _.toString(profile.id)
+          providerId
         })
       }
     }
@@ -260,7 +268,7 @@ module.exports = class User extends Model {
       // Create account
       user = await WIKI.models.users.query().insertAndFetch({
         providerKey: providerKey,
-        providerId: _.toString(profile.id),
+        providerId,
         email: primaryEmail,
         name: displayName,
         pictureUrl: pictureUrl,
@@ -406,8 +414,12 @@ module.exports = class User extends Model {
     return new Promise((resolve, reject) => {
       context.req.login(user, { session: false }, async errc => {
         if (errc) { return reject(errc) }
-        const jwtToken = await WIKI.models.users.refreshToken(user)
-        resolve({ jwt: jwtToken.token, redirect })
+        try {
+          const jwtToken = await WIKI.models.users.refreshToken(user)
+          resolve({ jwt: jwtToken.token, redirect })
+        } catch (err) {
+          reject(err)
+        }
       })
     })
   }
@@ -424,12 +436,14 @@ module.exports = class User extends Model {
         WIKI.logger.warn(`Failed to refresh token for user ${user}: Not found.`)
         throw new WIKI.Error.AuthGenericError()
       }
-      if (!user.isActive) {
-        WIKI.logger.warn(`Failed to refresh token for user ${user}: Inactive.`)
-        throw new WIKI.Error.AuthAccountBanned()
-      }
     } else if (_.isNil(user.groups)) {
       user.groups = await user.$relatedQuery('groups').select('groups.id', 'permissions')
+    }
+
+    // Never issue a token for a deactivated account, no matter how the user was provided
+    if (!user.isActive) {
+      WIKI.logger.warn(`Failed to refresh token for user ${user.id}: Inactive.`)
+      throw new WIKI.Error.AuthAccountBanned()
     }
 
     // Update Last Login Date
@@ -476,6 +490,8 @@ module.exports = class User extends Model {
         if (user.verifyTFA(securityCode)) {
           if (setup) {
             await user.enableTFA()
+            // The setup token is kept on failed attempts, but must not be reusable once setup is complete
+            await WIKI.models.userKeys.destroyToken({ token: continuationToken })
           }
           return WIKI.models.users.afterLoginChecks(user, context, { skipTFA: true })
         } else {
@@ -511,8 +527,12 @@ module.exports = class User extends Model {
       return new Promise((resolve, reject) => {
         context.req.logIn(usr, { session: false }, async err => {
           if (err) { return reject(err) }
-          const jwtToken = await WIKI.models.users.refreshToken(usr)
-          resolve({ jwt: jwtToken.token })
+          try {
+            const jwtToken = await WIKI.models.users.refreshToken(usr)
+            resolve({ jwt: jwtToken.token })
+          } catch (err) {
+            reject(err)
+          }
         })
       })
     } else {
@@ -542,7 +562,8 @@ module.exports = class User extends Model {
 
     await WIKI.mail.send({
       template: 'accountResetPwd',
-      to: email,
+      // Always use the address on file, as the DB can match a look-alike of the typed address
+      to: usr.email,
       subject: `Password Reset Request`,
       data: {
         preheadertext: `A password reset was requested for ${WIKI.config.title}`,

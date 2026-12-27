@@ -268,6 +268,13 @@ module.exports = class Page extends Model {
       throw new WIKI.Error.PageDuplicateCreate()
     }
 
+    // -> Check for conflicting path spelling
+    await WIKI.models.pages.checkPathSpelling({
+      user: opts.user,
+      destinationLocale: opts.locale,
+      destinationPath: opts.path
+    })
+
     // -> Check for empty content
     if (!opts.content || _.trim(opts.content).length < 1) {
       throw new WIKI.Error.PageEmptyContent()
@@ -369,16 +376,20 @@ module.exports = class Page extends Model {
    */
   static async updatePage(opts) {
     // -> Fetch original page
-    const ogPage = await WIKI.models.pages.query().findById(opts.id)
+    const ogPage = await WIKI.models.pages.query().findById(opts.id).withGraphFetched('tags')
     if (!ogPage) {
       throw new Error('Invalid Page Id')
     }
 
-    // -> Check for page access
-    if (!WIKI.auth.checkAccess(opts.user, ['write:pages'], {
+    // -> Rules are always evaluated against the stored page, never the user-provided values
+    const ogPageRuleArgs = {
       locale: ogPage.localeCode,
-      path: ogPage.path
-    })) {
+      path: ogPage.path,
+      tags: ogPage.tags
+    }
+
+    // -> Check for page access
+    if (!WIKI.auth.checkAccess(opts.user, ['write:pages'], ogPageRuleArgs)) {
       throw new WIKI.Error.PageUpdateForbidden()
     }
 
@@ -399,10 +410,7 @@ module.exports = class Page extends Model {
 
     // -> Format CSS Scripts
     let scriptCss = _.get(ogPage, 'extra.css', '')
-    if (WIKI.auth.checkAccess(opts.user, ['write:styles'], {
-      locale: ogPage.localeCode,
-      path: ogPage.path
-    })) {
+    if (WIKI.auth.checkAccess(opts.user, ['write:styles'], ogPageRuleArgs)) {
       if (!_.isEmpty(opts.scriptCss)) {
         scriptCss = new CleanCSS({ inline: false }).minify(opts.scriptCss).styles
       } else {
@@ -412,19 +420,26 @@ module.exports = class Page extends Model {
 
     // -> Format JS Scripts
     let scriptJs = _.get(ogPage, 'extra.js', '')
-    if (WIKI.auth.checkAccess(opts.user, ['write:scripts'], {
-      locale: ogPage.localeCode,
-      path: ogPage.path
-    })) {
+    if (WIKI.auth.checkAccess(opts.user, ['write:scripts'], ogPageRuleArgs)) {
       scriptJs = opts.scriptJs || ''
     }
 
-    // -> Check move access (must occur before any change is saved)
+    // -> Check if the move is possible (must occur before any change is saved)
     if (shouldMove) {
-      WIKI.models.pages.checkMoveAccess({
+      // The move itself occurs once the new tags are saved, so both current and new tags must allow it
+      const newTags = _.map(opts.tags, t => ({ tag: _.trim(t).toLowerCase() }))
+      for (const tags of [ogPage.tags, newTags]) {
+        WIKI.models.pages.checkMoveAccess({
+          user: opts.user,
+          page: { localeCode: ogPage.localeCode, path: ogPage.path, tags },
+          extra: { js: scriptJs, css: scriptCss },
+          destinationLocale,
+          destinationPath
+        })
+      }
+      await WIKI.models.pages.checkPathCollision({ destinationLocale, destinationPath })
+      await WIKI.models.pages.checkPathSpelling({
         user: opts.user,
-        page: ogPage,
-        extra: { js: scriptJs, css: scriptCss },
         destinationLocale,
         destinationPath
       })
@@ -694,18 +709,19 @@ module.exports = class Page extends Model {
    *
    * @param {Object} opts
    * @param {Object} opts.user User performing the move
-   * @param {Object} opts.page Page at its current location
+   * @param {Object} opts.page Page at its current location, including its tags
    * @param {Object} opts.extra Scripts (js) and styles (css) the page will carry to the destination
    * @param {String} opts.destinationLocale Destination locale
    * @param {String} opts.destinationPath Normalized destination path
    */
   static checkMoveAccess({ user, page, extra, destinationLocale, destinationPath }) {
-    const destination = { locale: destinationLocale, path: destinationPath }
+    const destination = { locale: destinationLocale, path: destinationPath, tags: page.tags }
 
     // -> Check for source page access
     if (!WIKI.auth.checkAccess(user, ['manage:pages'], {
       locale: page.localeCode,
-      path: page.path
+      path: page.path,
+      tags: page.tags
     })) {
       throw new WIKI.Error.PageMoveForbidden()
     }
@@ -725,6 +741,60 @@ module.exports = class Page extends Model {
   }
 
   /**
+   * Ensure no page exists at a destination. Throws if there is one.
+   *
+   * @param {Object} opts
+   * @param {String} opts.destinationLocale Destination locale
+   * @param {String} opts.destinationPath Normalized destination path
+   */
+  static async checkPathCollision({ destinationLocale, destinationPath }) {
+    const destPage = await WIKI.models.pages.query().select('id').findOne({
+      path: destinationPath,
+      localeCode: destinationLocale
+    })
+    if (destPage) {
+      throw new WIKI.Error.PagePathCollision()
+    }
+  }
+
+  /**
+   * Ensure a path doesn't match an existing page or folder that is spelled differently.
+   * Throws if it does.
+   *
+   * On databases that ignore case or accents, such a page would be served under the
+   * existing path while evading the page rules set on it. System admins are not subject
+   * to page rules, therefore they (and storage imports) are not restricted.
+   *
+   * @param {Object} opts
+   * @param {Object} opts.user User creating / moving the page
+   * @param {String} opts.destinationLocale Destination locale
+   * @param {String} opts.destinationPath Normalized destination path
+   */
+  static async checkPathSpelling({ user, destinationLocale, destinationPath }) {
+    if (WIKI.auth.checkAccess(user, ['manage:system'])) {
+      return
+    }
+
+    // -> List the path and all its parent folders, e.g. a/b/c => a, a/b, a/b/c
+    const parts = destinationPath.split('/')
+    const paths = parts.map((part, idx) => _.take(parts, idx + 1).join('/'))
+
+    // -> The DB decides what is considered equal, so that it always agrees with page lookups
+    const entries = await WIKI.models.knex('pageTree')
+      .select('path', 'localeCode', 'depth')
+      .where('localeCode', destinationLocale)
+      .whereIn('path', paths)
+
+    const hasConflict = paths.some((currentPath, idx) => {
+      const matches = entries.filter(e => e.depth === idx + 1)
+      return matches.length > 0 && !matches.some(e => e.path === currentPath && e.localeCode === destinationLocale)
+    })
+    if (hasConflict) {
+      throw new WIKI.Error.PagePathSpellingConflict()
+    }
+  }
+
+  /**
    * Move a Page
    *
    * @param {Object} opts Page Properties
@@ -733,12 +803,12 @@ module.exports = class Page extends Model {
   static async movePage(opts) {
     let page
     if (_.has(opts, 'id')) {
-      page = await WIKI.models.pages.query().findById(opts.id)
+      page = await WIKI.models.pages.query().findById(opts.id).withGraphFetched('tags')
     } else {
       page = await WIKI.models.pages.query().findOne({
         path: opts.path,
         localeCode: opts.locale
-      })
+      }).withGraphFetched('tags')
     }
     if (!page) {
       throw new WIKI.Error.PageNotFound()
@@ -757,13 +827,17 @@ module.exports = class Page extends Model {
     })
 
     // -> Check for existing page at destination path
-    const destPage = await WIKI.models.pages.query().findOne({
-      path: opts.destinationPath,
-      localeCode: opts.destinationLocale
+    await WIKI.models.pages.checkPathCollision({
+      destinationLocale: opts.destinationLocale,
+      destinationPath: opts.destinationPath
     })
-    if (destPage) {
-      throw new WIKI.Error.PagePathCollision()
-    }
+
+    // -> Check for conflicting path spelling
+    await WIKI.models.pages.checkPathSpelling({
+      user: opts.user,
+      destinationLocale: opts.destinationLocale,
+      destinationPath: opts.destinationPath
+    })
 
     // -> Create version snapshot
     await WIKI.models.pageHistory.addVersion({
@@ -846,7 +920,7 @@ module.exports = class Page extends Model {
 
     // -> Check for page access
     if (!WIKI.auth.checkAccess(opts.user, ['delete:pages'], {
-      locale: page.locale,
+      locale: page.localeCode,
       path: page.path
     })) {
       throw new WIKI.Error.PageDeleteForbidden()
